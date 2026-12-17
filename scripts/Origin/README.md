@@ -19,3 +19,8 @@ scripts/
 │   └── example.user.js       # 原始版本
 └── example.user.js           # 检查、修改后的版本
 ```
+
+
+## 已归档原始版本
+
+- `JavDB 评论批量搜索 1.1.1.user.js`：JavDB 评论批量搜索原始版，作为 1.2.0 维护版的不可修改基准。
