@@ -1,11 +1,11 @@
 // ==UserScript==
-// @name         JavDB 评论批量搜索维护版
+// @name         JavDB 评论批量搜索
 // @namespace    https://github.com/shenshou/MyTamperMonkeyJs
-// @version      1.2.0
+// @version      1.2.1
 // @description  在 JavDB 当前登录会话中批量搜索番号并从原站评论页获取评论，支持筛选、暂停、继续与批量复制
 // @match        https://javdb.com/*
-// @downloadURL  https://raw.githubusercontent.com/shenshou/MyTamperMonkeyJs/main/scripts/JavDB评论批量搜索维护版.user.js
-// @updateURL    https://raw.githubusercontent.com/shenshou/MyTamperMonkeyJs/main/scripts/JavDB评论批量搜索维护版.user.js
+// @downloadURL  https://raw.githubusercontent.com/shenshou/MyTamperMonkeyJs/main/scripts/javdb-review-batch.user.js
+// @updateURL    https://raw.githubusercontent.com/shenshou/MyTamperMonkeyJs/main/scripts/javdb-review-batch.user.js
 // @grant        none
 // @run-at       document-idle
 // @noframes
