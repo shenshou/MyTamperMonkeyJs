@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         JavDB 评论批量搜索
 // @namespace    https://github.com/shenshou/MyTamperMonkeyJs
-// @version      1.2.1
-// @description  在 JavDB 当前登录会话中批量搜索番号并从原站评论页获取评论，支持筛选、暂停、继续与批量复制
+// @version      1.2.2
+// @description  在 JavDB 当前登录会话中批量搜索番号并从原站评论分页获取评论，支持筛选、暂停、继续与批量复制
 // @match        https://javdb.com/*
 // @downloadURL  https://raw.githubusercontent.com/shenshou/MyTamperMonkeyJs/main/scripts/javdb-review-batch.user.js
 // @updateURL    https://raw.githubusercontent.com/shenshou/MyTamperMonkeyJs/main/scripts/javdb-review-batch.user.js
@@ -121,34 +121,29 @@
     }).filter(review=>review.content||review.username!=='匿名用户')
     const bodyText=String(doc.body?.textContent||'')
     const hasReviewRegion=!!doc.querySelector('dt.review-item,.review-item,.review-list,.reviews,#reviews,.review-container,.review-items,.pagination')||
-      /暂无评论|尚无评论|没有评论|no reviews/i.test(bodyText)
+      /暂无内容|暂无评论|暫無內容|尚无评论|沒有評論|没有评论|no reviews/i.test(bodyText)
     if(!reviews.length&&!hasReviewRegion)throw Object.assign(new Error('未识别到 JavDB 评论列表结构，页面可能已改版或返回了非评论页面；为避免误报为空，已停止该任务。'),{retryable:false})
     return reviews
   }
-  function nextReviewPage(doc,currentUrl) {
-    let link=doc.querySelector('a[rel~="next"],.pagination-next,.pagination a.next,.pagination a.next_page,.pagination li.next a,.pagination a[aria-label*="Next"],.pagination a[aria-label*="下一页"]')
-    if(!link){
-      const current=doc.querySelector('.pagination .active,.pagination .current,.pagination .is-current,.pagination [aria-current="page"]')
-      const currentItem=current?.closest('li')||current?.parentElement
-      link=currentItem?.nextElementSibling?.querySelector('a[href]')||
-        (current?.nextElementSibling?.matches?.('a[href]')?current.nextElementSibling:null)
-    }
-    if(!link){
-      link=[...doc.querySelectorAll('.pagination a[href]')].find(anchor=>/^(下一页|next|›|»|>|›|»)$/i.test(anchor.textContent.trim()))||null
-    }
-    if(!link)return null
-    const current=new URL(currentUrl,location.origin)
-    let next
-    try{next=new URL(link.getAttribute('href'),current)}catch{return null}
-    const expectedPath=current.pathname.replace(/\/+$/,'')
-    if(next.origin!==location.origin||next.pathname.replace(/\/+$/,'')!==expectedPath||next.href===current.href)return null
-    return next.href
+  function dedupe(reviews) {
+    const seen=new Set()
+    return reviews.filter(review=>{
+      const key=review?.id!=null?'id:'+String(review.id):[
+        String(review?.username||''),
+        String(review?.created_at||''),
+        String(review?.content||'')
+      ].join('|')
+      if(seen.has(key))return false
+      seen.add(key)
+      return true
+    })
   }
-  function reviewPageUrl(movie) {
+  function reviewPageUrl(movie,page=1) {
     const detail=new URL(movie.url,location.origin)
     if(detail.origin!==location.origin||!/^\/v\/[a-zA-Z0-9]+\/?$/.test(detail.pathname))throw Object.assign(new Error('影片详情地址异常，拒绝请求非 JavDB 评论页面。'),{retryable:false})
     detail.search='';detail.hash=''
-    detail.pathname=detail.pathname.replace(/\/+$/,'')+'/reviews'
+    detail.pathname=detail.pathname.replace(/\/+$/,'')+'/reviews/lastest'
+    detail.searchParams.set('page',String(page))
     return detail.href
   }
   async function getReviews(movie,pageUrl,signal){
@@ -160,7 +155,8 @@
     catch(error){throw Object.assign(new Error('JavDB 原站评论页网络请求失败：'+(error.message||'网络中断')), {cause:error,stage:'reviews'})}
     const html=await response.text()
     const doc=inspectHtmlResponse(response,html,'reviews')
-    return{items:parseReviewsFromDoc(doc),nextPageUrl:nextReviewPage(doc,url.href),status:response.status}
+    const items=parseReviewsFromDoc(doc)
+    return{items,status:response.status}
   }
   function wait(ms){
     const until=Date.now()+Math.max(0,ms)
@@ -249,18 +245,18 @@
       task.movie=exact[0];task.nextPage=Math.max(1,Number(task.nextPage)||1)
     }
     let page=Math.max(1,Number(task.nextPage)||1)
-    let pageUrl=task.nextPageUrl||reviewPageUrl(task.movie)
+    let pageUrl=task.nextPageUrl||reviewPageUrl(task.movie,page)
     while(page<=MAX_PAGES&&pageUrl){
       const result=await requestPolicy(task,'reviews',()=>getReviews(task.movie,pageUrl,state.controller.signal))
       const items=result.items,previous=(task.reviews||[]).length
       task.reviews=dedupe([...(task.reviews||[]),...items])
       task.pagesFetched=page
-      task.nextPage=page+1
-      task.nextPageUrl=result.nextPageUrl
+      task.nextPage=items.length?page+1:page
+      task.nextPageUrl=items.length?reviewPageUrl(task.movie,page+1):null
       render()
-      if(!result.nextPageUrl)break
+      if(!items.length)break
       if(task.reviews.length===previous){task.warning='下一页没有产生新的评论，已停止继续请求以避免重复抓取。';break}
-      pageUrl=result.nextPageUrl
+      pageUrl=task.nextPageUrl
       page++
     }
     if(page>MAX_PAGES&&task.nextPageUrl)task.warning='评论页数超过 '+MAX_PAGES+' 页，已停止继续请求。'
@@ -352,7 +348,7 @@ input,select{width:100%;padding:8px;border:1px solid #cfd5df;border-radius:8px;b
 </div>
 <div class="message" id="message" role="status"></div><div class="stats" id="stats"></div><div id="results"></div>
 </div>
-<footer class="foot">评论从 JavDB 原站 /reviews 页面获取；分页及每页数量由网站决定。任务进度仅保存在当前页面运行期间；刷新或关闭标签页会终止任务。不读取、保存或导出账号密码与 Cookie。脚本不会绕过验证码或上游访问限制。</footer>
+<footer class="foot">评论从 JavDB 原站 /reviews/lastest 分页获取；每页数量由网站决定。任务进度仅保存在当前页面运行期间；刷新或关闭标签页会终止任务。不读取、保存或导出账号密码与 Cookie。脚本不会绕过验证码或上游访问限制。</footer>
 </section>`
   const $=s=>shadow.querySelector(s),launcher=$('.launcher'),panel=$('.panel'),message=$('#message'),results=$('#results')
   const numbers=$('#numbers'),interval=$('#interval'),keywords=$('#keywords'),sinceInput=$('#since')
