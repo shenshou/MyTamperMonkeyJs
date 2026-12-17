@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         JavDB 评论批量搜索
 // @namespace    https://github.com/shenshou/MyTamperMonkeyJs
-// @version      1.2.1
-// @description  在 JavDB 当前登录会话中批量搜索番号并从原站评论页获取评论，支持筛选、暂停、继续与批量复制
+// @version      1.2.2
+// @description  在 JavDB 当前登录会话中批量搜索番号并从原站评论分页获取评论，支持筛选、暂停、继续与批量复制
 // @match        https://javdb.com/*
 // @downloadURL  https://raw.githubusercontent.com/shenshou/MyTamperMonkeyJs/main/scripts/javdb-review-batch.user.js
 // @updateURL    https://raw.githubusercontent.com/shenshou/MyTamperMonkeyJs/main/scripts/javdb-review-batch.user.js
@@ -124,6 +124,19 @@
       /暂无内容|暂无评论|暫無內容|尚无评论|沒有評論|没有评论|no reviews/i.test(bodyText)
     if(!reviews.length&&!hasReviewRegion)throw Object.assign(new Error('未识别到 JavDB 评论列表结构，页面可能已改版或返回了非评论页面；为避免误报为空，已停止该任务。'),{retryable:false})
     return reviews
+  }
+  function dedupe(reviews) {
+    const seen=new Set()
+    return reviews.filter(review=>{
+      const key=review?.id!=null?'id:'+String(review.id):[
+        String(review?.username||''),
+        String(review?.created_at||''),
+        String(review?.content||'')
+      ].join('|')
+      if(seen.has(key))return false
+      seen.add(key)
+      return true
+    })
   }
   function reviewPageUrl(movie,page=1) {
     const detail=new URL(movie.url,location.origin)
