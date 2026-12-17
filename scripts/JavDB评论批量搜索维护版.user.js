@@ -16,14 +16,13 @@
   'use strict'
   const MAX_PAGES=200, MAX_RETRIES=2, AUTO_WAIT_LIMIT=120000
   const API_ORIGIN='https://jdforrepam.com'
-  const API_PAGE_LIMIT=100
   // 公共 AppKey 仅用于设备登记签名，不是用户账号凭据。
   const APP_KEY_ID='zgderkluz0'
   const APP_KEY_SECRET='e1184d85e8e82e466ecc6d6932462eeae0ef6856f15288222234d107b1f812b6'
   const APP_PROFILE={app_channel:'official',app_version:'1.9.44',app_version_number:'10944',platform:'android',system_version:'13',device_model:'Pixel 6',device_name:'Pixel'}
   const API_DEVICE_STORAGE_KEY='javdb-review-batch-app-device-v2'
   let apiDevicePromise=null
-  const state={tasks:[],running:false,paused:false,stopped:false,controller:null,resume:null,lastAt:0,interval:8000,keywords:'',sinceDate:'',message:'脚本已就绪。优先使用移动端评论接口，失败时回退原站分页。'}
+  const state={tasks:[],running:false,paused:false,stopped:false,controller:null,resume:null,lastAt:0,interval:8000,pageSize:20,keywords:'',sinceDate:'',message:'脚本已就绪。优先使用移动端评论接口，失败时回退原站分页。'}
 
   function retryAfter(value){
     if(!value)return null
@@ -208,8 +207,8 @@
     if(!apiDevicePromise)apiDevicePromise=registerApiDevice(signal).finally(()=>{apiDevicePromise=null})
     return apiDevicePromise
   }
-  function buildAppQuery(deviceUuid,page){
-    const params=new URLSearchParams(),values={...APP_PROFILE,device_uuid:deviceUuid,page:String(page),sort_by:'hotly',limit:String(API_PAGE_LIMIT)}
+  function buildAppQuery(deviceUuid,page,pageSize){
+    const params=new URLSearchParams(),values={...APP_PROFILE,device_uuid:deviceUuid,page:String(page),sort_by:'hotly',limit:String(pageSize)}
     for(const [key,value] of Object.entries(values))params.append(key,String(value))
     params.sort();return params.toString()
   }
@@ -217,7 +216,7 @@
     return{id:review?.id??review?.review_id??undefined,username:String(review?.username??review?.author??review?.user?.username??review?.user?.name??'匿名用户'),content:String(review?.content??review?.comment??''),created_at:String(review?.created_at??review?.createdAt??review?.date??''),rating:review?.score??review?.rating??'',likes_count:review?.likes_count??review?.likes??review?.up_votes??0}
   }
   async function getApiReviews(movie,page,signal,deviceRetried=false){
-    const device=await getApiDevice(signal),path='/api/v1/movies/'+encodeURIComponent(movie.movieId)+'/reviews',query=buildAppQuery(device.uuid,page)
+    const device=await getApiDevice(signal),path='/api/v1/movies/'+encodeURIComponent(movie.movieId)+'/reviews',query=buildAppQuery(device.uuid,page,state.pageSize)
     const headers={'Accept':'application/json','Accept-Language':'zh-CN','X-JD-Device':device.id,...await buildAppSignatureHeaders(device.id,device.secret,'GET',path,query,'')}
     let response
     try{response=await fetchApiWithTimeout(API_ORIGIN+path+'?'+query,{method:'GET',headers,credentials:'omit',cache:'no-store'},signal)}
@@ -328,7 +327,7 @@
       while(page<=MAX_PAGES){
         const result=await requestPolicy(task,'api',()=>getApiReviews(task.movie,page,state.controller.signal))
         const stateAfter=appendPage(result.items,page)
-        state.message=task.number+'：移动端接口第 '+page+' 页返回 '+result.items.length+' 条评论（limit='+API_PAGE_LIMIT+'）。';render()
+        state.message=task.number+'：移动端接口第 '+page+' 页返回 '+result.items.length+' 条评论（limit='+state.pageSize+'）。';render()
         if(stateAfter.empty){if(page===1&&task.reviews.length===0)throw apiError('移动端评论接口第一页为空，改用原站验证评论列表。');break}
         if(stateAfter.duplicate){task.warning='移动端接口下一页没有产生新评论，已停止继续请求以避免重复抓取。';break}
         page++
@@ -438,7 +437,7 @@ input,select{width:100%;padding:8px;border:1px solid #cfd5df;border-radius:8px;b
 <textarea id="numbers" placeholder="例如：&#10;SSIS-123&#10;PASN-027-U&#10;IPX-811"></textarea>
 <div class="settings">
 <div><label for="interval">请求间隔</label><select id="interval"><option value="5000">5 秒</option><option value="8000" selected>8 秒（默认）</option><option value="10000">10 秒</option><option value="15000">15 秒</option></select></div>
-<div><label for="pageSize">每次请求数量</label><select id="pageSize" disabled><option>API limit=100（实际以接口返回为准）</option></select></div>
+<div><label for="pageSize">每次请求数量</label><select id="pageSize"><option value="20" selected>20 条（默认）</option><option value="40">40 条</option></select></div>
 <div><label for="keywords">评论关键词（可选）</label><input id="keywords" placeholder="多个词用逗号分隔"/></div>
 <div><label for="since">评论起始日期（可选）</label><input id="since" type="date"/></div>
 </div>
@@ -447,10 +446,10 @@ input,select{width:100%;padding:8px;border:1px solid #cfd5df;border-radius:8px;b
 </div>
 <div class="message" id="message" role="status"></div><div class="stats" id="stats"></div><div id="results"></div>
 </div>
-<footer class="foot">优先通过 JavDB 移动端评论接口获取（请求 limit=100），接口不可用时回退原站 /reviews/lastest 分页。评论仅保存在当前页面内存；本机油猴存储只保存设备签名凭据，不缓存评论。接口请求不携带 JavDB Cookie 或账号登录令牌。脚本不会绕过验证码或上游访问限制。</footer>
+<footer class="foot">优先通过 JavDB 移动端评论接口获取，可选择每次请求 20 条（默认）或 40 条；接口不可用时回退原站 /reviews/lastest 分页（数量由网站决定）。评论仅保存在当前页面内存；本机油猴存储只保存设备签名凭据，不缓存评论。接口请求不携带 JavDB Cookie 或账号登录令牌。脚本不会绕过验证码或上游访问限制。</footer>
 </section>`
   const $=s=>shadow.querySelector(s),launcher=$('.launcher'),panel=$('.panel'),message=$('#message'),results=$('#results')
-  const numbers=$('#numbers'),interval=$('#interval'),keywords=$('#keywords'),sinceInput=$('#since')
+  const numbers=$('#numbers'),interval=$('#interval'),pageSize=$('#pageSize'),keywords=$('#keywords'),sinceInput=$('#since')
   function label(status){return({queued:'排队中',searching:'搜索影片中',fetching:'获取评论中',retrying:'等待重试',completed:'已完成',failed:'失败','not-found':'未找到',ambiguous:'需要选择',paused:'已暂停'})[status]||status}
   function render(){
     message.textContent=state.message
@@ -490,7 +489,7 @@ input,select{width:100%;padding:8px;border:1px solid #cfd5df;border-radius:8px;b
     if(action==='start'){
       const list=parseNumbers(numbers.value)
       if(!list.length){state.message='没有识别到有效番号。';render();return}
-      state.interval=Number(interval.value)||8000;state.keywords=keywords.value;state.sinceDate=sinceInput.value;newBatch(list)
+      state.interval=Number(interval.value)||8000;state.pageSize=Number(pageSize.value)||20;state.keywords=keywords.value;state.sinceDate=sinceInput.value;newBatch(list)
     }
     if(action==='pause')pause()
     if(action==='resume')resume()
@@ -504,6 +503,7 @@ input,select{width:100%;padding:8px;border:1px solid #cfd5df;border-radius:8px;b
   keywords.addEventListener('input',()=>{state.keywords=keywords.value;render()})
   sinceInput.addEventListener('change',()=>{state.sinceDate=sinceInput.value;render()})
   interval.addEventListener('change',()=>{state.interval=Number(interval.value)||8000;})
+  pageSize.addEventListener('change',()=>{state.pageSize=Number(pageSize.value)||20})
   render()
   window.addEventListener('beforeunload',()=>{if(state.running){state.stopped=true;state.controller?.abort();}})
 })()
