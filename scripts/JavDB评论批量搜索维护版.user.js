@@ -1,12 +1,13 @@
 // ==UserScript==
 // @name         JavDB 评论批量搜索
 // @namespace    https://github.com/shenshou/MyTamperMonkeyJs
-// @version      1.2.2
-// @description  在 JavDB 当前登录会话中批量搜索番号并从原站评论分页获取评论，支持筛选、暂停、继续与批量复制
+// @version      1.2.3
+// @description  批量搜索番号，优先通过 JavDB 移动端评论接口获取，失败时回退原站分页
 // @match        https://javdb.com/*
+// @grant        GM_getValue
+// @grant        GM_setValue
 // @downloadURL  https://raw.githubusercontent.com/shenshou/MyTamperMonkeyJs/main/scripts/javdb-review-batch.user.js
 // @updateURL    https://raw.githubusercontent.com/shenshou/MyTamperMonkeyJs/main/scripts/javdb-review-batch.user.js
-// @grant        none
 // @run-at       document-idle
 // @noframes
 // ==/UserScript==
@@ -14,7 +15,15 @@
 (() => {
   'use strict'
   const MAX_PAGES=200, MAX_RETRIES=2, AUTO_WAIT_LIMIT=120000
-  const state={tasks:[],running:false,paused:false,stopped:false,controller:null,resume:null,lastAt:0,interval:8000,keywords:'',sinceDate:'',message:'脚本已就绪。评论将从 JavDB 原站页面获取。'}
+  const API_ORIGIN='https://jdforrepam.com'
+  const API_PAGE_LIMIT=100
+  // 公共 AppKey 仅用于设备登记签名，不是用户账号凭据。
+  const APP_KEY_ID='zgderkluz0'
+  const APP_KEY_SECRET='e1184d85e8e82e466ecc6d6932462eeae0ef6856f15288222234d107b1f812b6'
+  const APP_PROFILE={app_channel:'official',app_version:'1.9.44',app_version_number:'10944',platform:'android',system_version:'13',device_model:'Pixel 6',device_name:'Pixel'}
+  const API_DEVICE_STORAGE_KEY='javdb-review-batch-app-device-v2'
+  let apiDevicePromise=null
+  const state={tasks:[],running:false,paused:false,stopped:false,controller:null,resume:null,lastAt:0,interval:8000,keywords:'',sinceDate:'',message:'脚本已就绪。优先使用移动端评论接口，失败时回退原站分页。'}
 
   function retryAfter(value){
     if(!value)return null
@@ -146,7 +155,7 @@
     detail.searchParams.set('page',String(page))
     return detail.href
   }
-  async function getReviews(movie,pageUrl,signal){
+  async function getHtmlReviews(movie,pageUrl,signal){
     const expected=reviewPageUrl(movie)
     const url=new URL(pageUrl||expected,location.origin)
     if(url.origin!==location.origin||url.pathname!==new URL(expected).pathname)throw Object.assign(new Error('评论分页地址超出当前影片的 JavDB 原站评论路径，已阻止请求。'),{retryable:false})
@@ -157,6 +166,67 @@
     const doc=inspectHtmlResponse(response,html,'reviews')
     const items=parseReviewsFromDoc(doc)
     return{items,status:response.status}
+  }
+  const encoder=new TextEncoder()
+  function bytesToHex(bytes){return [...bytes].map(value=>value.toString(16).padStart(2,'0')).join('')}
+  async function sha256Hex(value){const digest=await crypto.subtle.digest('SHA-256',encoder.encode(value));return bytesToHex(new Uint8Array(digest))}
+  async function hmacSha256Hex(secret,message){const key=await crypto.subtle.importKey('raw',encoder.encode(secret),{name:'HMAC',hash:'SHA-256'},false,['sign']);const signature=await crypto.subtle.sign('HMAC',key,encoder.encode(message));return bytesToHex(new Uint8Array(signature))}
+  function randomHex(size=16){return bytesToHex(crypto.getRandomValues(new Uint8Array(size)))}
+  function createDeviceUuid(){return typeof crypto.randomUUID==='function'?crypto.randomUUID():randomHex(16)}
+  async function buildAppSignatureHeaders(deviceId,secret,method,path,query='',body=''){
+    const ts=String(Math.floor(Date.now()/1000)),nonce=randomHex(16),bodyHash=await sha256Hex(body)
+    const canonical=['JD2',method,path,query,bodyHash,ts,nonce,deviceId].join('\n')
+    return {'X-JD-Ts':ts,'X-JD-Nonce':nonce,'X-JD-Sign':await hmacSha256Hex(secret,canonical)}
+  }
+  function apiError(message,status=null,action='',retryable=false){const error=new Error(message);if(status!=null)error.status=status;error.retryable=retryable;error.apiAction=action;return error}
+  async function fetchApiWithTimeout(url,options,signal){
+    const controller=new AbortController(),abort=()=>controller.abort()
+    if(signal?.aborted)controller.abort();else signal?.addEventListener('abort',abort,{once:true})
+    const timeoutId=setTimeout(()=>controller.abort(),10000)
+    try{return await fetch(url,{...options,signal:controller.signal})}
+    catch(error){if(signal?.aborted)throw error;if(error.name==='AbortError')throw apiError('移动端接口请求超时',408,'',true);throw error}
+    finally{clearTimeout(timeoutId);signal?.removeEventListener('abort',abort)}
+  }
+  async function registerApiDevice(signal){
+    const path='/api/v2/devices'
+    const body=JSON.stringify({platform:'android',app_version:'official',app_version_number:'1.9.44'})
+    const headers={'Accept':'application/json','Accept-Language':'zh-CN','Content-Type':'application/json','X-JD-Key':APP_KEY_ID,...await buildAppSignatureHeaders(APP_KEY_ID,APP_KEY_SECRET,'POST',path,'',body)}
+    let response
+    try{response=await fetchApiWithTimeout(API_ORIGIN+path,{method:'POST',headers,body,credentials:'omit',cache:'no-store'},signal)}
+    catch(error){if(error.name==='AbortError'||error.retryable!==undefined)throw error;throw apiError('设备登记网络请求失败：'+(error.message||'网络中断'),null,'',true)}
+    const payload=await response.json().catch(()=>null)
+    if(!response.ok)throw apiError('设备登记失败：HTTP '+response.status,response.status,'',[408,425,500,502,503,504].includes(response.status))
+    const data=payload?.data
+    if(!(payload?.success===1||payload?.success===true)||!data?.device_id||!data?.device_secret)throw apiError('设备登记失败：'+(payload?.message||payload?.action||'响应结构无效'),null,payload?.action||'')
+    const device={id:String(data.device_id),secret:String(data.device_secret),uuid:createDeviceUuid()}
+    try{await GM_setValue(API_DEVICE_STORAGE_KEY,device)}catch(error){throw apiError('无法保存本机设备凭据：'+(error.message||'油猴存储不可用'))}
+    return device
+  }
+  async function getApiDevice(signal,forceRefresh=false){
+    if(forceRefresh){try{await GM_setValue(API_DEVICE_STORAGE_KEY,null)}catch{}apiDevicePromise=null}
+    else{let stored=null;try{stored=await GM_getValue(API_DEVICE_STORAGE_KEY,null)}catch{};if(stored&&typeof stored.id==='string'&&stored.id&&typeof stored.secret==='string'&&stored.secret&&typeof stored.uuid==='string'&&stored.uuid)return stored}
+    if(!apiDevicePromise)apiDevicePromise=registerApiDevice(signal).finally(()=>{apiDevicePromise=null})
+    return apiDevicePromise
+  }
+  function buildAppQuery(deviceUuid,page){
+    const params=new URLSearchParams(),values={...APP_PROFILE,device_uuid:deviceUuid,page:String(page),sort_by:'hotly',limit:String(API_PAGE_LIMIT)}
+    for(const [key,value] of Object.entries(values))params.append(key,String(value))
+    params.sort();return params.toString()
+  }
+  function normalizeApiReview(review){
+    return{id:review?.id??review?.review_id??undefined,username:String(review?.username??review?.author??review?.user?.username??review?.user?.name??'匿名用户'),content:String(review?.content??review?.comment??''),created_at:String(review?.created_at??review?.createdAt??review?.date??''),rating:review?.score??review?.rating??'',likes_count:review?.likes_count??review?.likes??review?.up_votes??0}
+  }
+  async function getApiReviews(movie,page,signal,deviceRetried=false){
+    const device=await getApiDevice(signal),path='/api/v1/movies/'+encodeURIComponent(movie.movieId)+'/reviews',query=buildAppQuery(device.uuid,page)
+    const headers={'Accept':'application/json','Accept-Language':'zh-CN','X-JD-Device':device.id,...await buildAppSignatureHeaders(device.id,device.secret,'GET',path,query,'')}
+    let response
+    try{response=await fetchApiWithTimeout(API_ORIGIN+path+'?'+query,{method:'GET',headers,credentials:'omit',cache:'no-store'},signal)}
+    catch(error){if(error.name==='AbortError'||error.retryable!==undefined)throw error;throw apiError('移动端评论接口网络请求失败：'+(error.message||'网络中断'),null,'',true)}
+    const payload=await response.json().catch(()=>null)
+    if(payload?.action==='DeviceExpired'&&!deviceRetried){await getApiDevice(signal,true);return getApiReviews(movie,page,signal,true)}
+    if(!response.ok)throw apiError('移动端评论接口返回 HTTP '+response.status,response.status,payload?.action||'',[408,425,500,502,503,504].includes(response.status))
+    if(!(payload?.success===1||payload?.success===true)||!Array.isArray(payload?.data?.reviews))throw apiError('移动端评论接口业务失败：'+(payload?.message||payload?.action||'评论数据结构无效'),null,payload?.action||'')
+    return{items:payload.data.reviews.map(normalizeApiReview),status:response.status}
   }
   function wait(ms){
     const until=Date.now()+Math.max(0,ms)
@@ -176,7 +246,7 @@
     await waitResume();state.lastAt=Date.now()
   }
   function errorText(error,stage){
-    const label=stage==='search'?'JavDB 影片搜索':'JavDB 原站评论页'
+    const label=stage==='search'?'JavDB 影片搜索':stage==='api'?'JavDB 移动端评论接口':'JavDB 原站评论页'
     if(error.login)return label+'失败：当前页面已跳转或返回登录界面，请先在 JavDB 登录后重新运行。'
     if(error.status===403)return label+'被拒绝：'+(error.challenge?'检测到 Cloudflare Challenge。':'上游返回 HTTP 403。')+'脚本不会尝试绕过验证或访问限制。'
     if(error.status===429)return label+'触发 HTTP 429；脚本将遵循 Retry-After 并限制重试。'
@@ -192,6 +262,7 @@
       catch(error){
         if(error.name==='AbortError'||state.stopped)throw error
         task.error=errorText(error,stage)
+        if(error.status===403&&stage==='api')throw error
         if(error.status===403){
           task.status='paused';state.paused=true
           state.message=task.number+' 的 JavDB 原站请求遇到 403，队列已暂停。请确认页面访问状态；脚本不会绕过验证或访问限制。';render();await waitResume();retries=0;continue
@@ -244,22 +315,50 @@
       if(exact.length>1){task.status='ambiguous';task.error='找到多个完全匹配结果，请选择影片。';return}
       task.movie=exact[0];task.nextPage=Math.max(1,Number(task.nextPage)||1)
     }
-    let page=Math.max(1,Number(task.nextPage)||1)
-    let pageUrl=task.nextPageUrl||reviewPageUrl(task.movie,page)
-    while(page<=MAX_PAGES&&pageUrl){
-      const result=await requestPolicy(task,'reviews',()=>getReviews(task.movie,pageUrl,state.controller.signal))
-      const items=result.items,previous=(task.reviews||[]).length
+    const appendPage=(items,page)=>{
+      const previous=(task.reviews||[]).length
       task.reviews=dedupe([...(task.reviews||[]),...items])
       task.pagesFetched=page
       task.nextPage=items.length?page+1:page
-      task.nextPageUrl=items.length?reviewPageUrl(task.movie,page+1):null
       render()
-      if(!items.length)break
-      if(task.reviews.length===previous){task.warning='下一页没有产生新的评论，已停止继续请求以避免重复抓取。';break}
-      pageUrl=task.nextPageUrl
-      page++
+      return{empty:!items.length,duplicate:items.length>0&&task.reviews.length===previous}
     }
-    if(page>MAX_PAGES&&task.nextPageUrl)task.warning='评论页数超过 '+MAX_PAGES+' 页，已停止继续请求。'
+    const runApiPages=async()=>{
+      let page=Math.max(1,Number(task.nextPage)||1)
+      while(page<=MAX_PAGES){
+        const result=await requestPolicy(task,'api',()=>getApiReviews(task.movie,page,state.controller.signal))
+        const stateAfter=appendPage(result.items,page)
+        state.message=task.number+'：移动端接口第 '+page+' 页返回 '+result.items.length+' 条评论（limit='+API_PAGE_LIMIT+'）。';render()
+        if(stateAfter.empty){if(page===1&&task.reviews.length===0)throw apiError('移动端评论接口第一页为空，改用原站验证评论列表。');break}
+        if(stateAfter.duplicate){task.warning='移动端接口下一页没有产生新评论，已停止继续请求以避免重复抓取。';break}
+        page++
+      }
+      if(page>MAX_PAGES&&task.nextPage>MAX_PAGES)task.warning='评论页数超过 '+MAX_PAGES+' 页，已停止继续请求。'
+    }
+    const runHtmlPages=async()=>{
+      let page=Math.max(1,Number(task.nextPage)||1)
+      while(page<=MAX_PAGES){
+        const result=await requestPolicy(task,'reviews',()=>getHtmlReviews(task.movie,reviewPageUrl(task.movie,page),state.controller.signal))
+        const stateAfter=appendPage(result.items,page)
+        state.message=task.number+'：原站网页第 '+page+' 页返回 '+result.items.length+' 条评论。';render()
+        if(stateAfter.empty)break
+        if(stateAfter.duplicate){task.warning=(task.warning?task.warning+'；':'')+'原站下一页没有产生新评论，已停止继续请求以避免重复抓取。';break}
+        page++
+      }
+      if(page>MAX_PAGES&&task.nextPage>MAX_PAGES)task.warning=(task.warning?task.warning+'；':'')+'评论页数超过 '+MAX_PAGES+' 页，已停止继续请求。'
+    }
+    if(task.source==='html')await runHtmlPages()
+    else{
+      task.source='api'
+      try{await runApiPages()}
+      catch(error){
+        if(error.name==='AbortError'||state.stopped)throw error
+        task.source='html';task.nextPage=1;task.pagesFetched=0
+        task.warning='移动端评论接口不可用（'+(error.message||'未知错误')+'），已回退 JavDB 原站网页分页。'
+        state.message=task.warning;render()
+        await runHtmlPages()
+      }
+    }
     task.status='completed';task.error=''
   }
   async function runQueue(){
@@ -293,7 +392,7 @@
   }
   function newBatch(numbers){
     if(state.running)return
-    state.tasks=numbers.map((number,i)=>({id:String(i)+'-'+number,number,status:'queued',movie:null,candidates:[],reviews:[],pagesFetched:0,nextPage:1,nextPageUrl:null,error:'',warning:''}))
+    state.tasks=numbers.map((number,i)=>({id:String(i)+'-'+number,number,status:'queued',movie:null,candidates:[],reviews:[],pagesFetched:0,nextPage:1,nextPageUrl:null,source:null,error:'',warning:''}))
     state.lastAt=0;runQueue()
   }
   function copyAll(){
@@ -339,7 +438,7 @@ input,select{width:100%;padding:8px;border:1px solid #cfd5df;border-radius:8px;b
 <textarea id="numbers" placeholder="例如：&#10;SSIS-123&#10;PASN-027-U&#10;IPX-811"></textarea>
 <div class="settings">
 <div><label for="interval">请求间隔</label><select id="interval"><option value="5000">5 秒</option><option value="8000" selected>8 秒（默认）</option><option value="10000">10 秒</option><option value="15000">15 秒</option></select></div>
-<div><label for="pageSize">每页获取数量</label><select id="pageSize" disabled><option>由 JavDB 原站决定</option></select></div>
+<div><label for="pageSize">每次请求数量</label><select id="pageSize" disabled><option>API limit=100（实际以接口返回为准）</option></select></div>
 <div><label for="keywords">评论关键词（可选）</label><input id="keywords" placeholder="多个词用逗号分隔"/></div>
 <div><label for="since">评论起始日期（可选）</label><input id="since" type="date"/></div>
 </div>
@@ -348,7 +447,7 @@ input,select{width:100%;padding:8px;border:1px solid #cfd5df;border-radius:8px;b
 </div>
 <div class="message" id="message" role="status"></div><div class="stats" id="stats"></div><div id="results"></div>
 </div>
-<footer class="foot">评论从 JavDB 原站 /reviews/lastest 分页获取；每页数量由网站决定。任务进度仅保存在当前页面运行期间；刷新或关闭标签页会终止任务。不读取、保存或导出账号密码与 Cookie。脚本不会绕过验证码或上游访问限制。</footer>
+<footer class="foot">优先通过 JavDB 移动端评论接口获取（请求 limit=100），接口不可用时回退原站 /reviews/lastest 分页。评论仅保存在当前页面内存；本机油猴存储只保存设备签名凭据，不缓存评论。接口请求不携带 JavDB Cookie 或账号登录令牌。脚本不会绕过验证码或上游访问限制。</footer>
 </section>`
   const $=s=>shadow.querySelector(s),launcher=$('.launcher'),panel=$('.panel'),message=$('#message'),results=$('#results')
   const numbers=$('#numbers'),interval=$('#interval'),keywords=$('#keywords'),sinceInput=$('#since')
@@ -364,7 +463,7 @@ input,select{width:100%;padding:8px;border:1px solid #cfd5df;border-radius:8px;b
       const head=document.createElement('div');head.className='task-head'
       const title=document.createElement('b');title.textContent=task.number
       const badge=document.createElement('span');badge.className='badge '+task.status;badge.textContent=label(task.status);head.append(title,badge);card.append(head)
-      if(task.movie){const movie=document.createElement('a');movie.href=task.movie.url;movie.target='_blank';movie.rel='noopener noreferrer';movie.textContent=task.movie.title+' · '+(task.reviews?.length||0)+' 条评论 · '+(task.pagesFetched||0)+' 页 · JavDB 原站';card.append(movie)}
+      if(task.movie){const movie=document.createElement('a');movie.href=task.movie.url;movie.target='_blank';movie.rel='noopener noreferrer';movie.textContent=task.movie.title+' · '+(task.reviews?.length||0)+' 条评论 · '+(task.pagesFetched||0)+' 页 · JavDB 评论';card.append(movie)}
       if(task.error){const p=document.createElement('p');p.className='error';p.textContent=task.error;card.append(p)}
       if(task.warning){const p=document.createElement('p');p.className='warning';p.textContent=task.warning;card.append(p)}
       if(task.status==='ambiguous'&&task.candidates?.length)task.candidates.forEach((candidate,candidateIndex)=>{
