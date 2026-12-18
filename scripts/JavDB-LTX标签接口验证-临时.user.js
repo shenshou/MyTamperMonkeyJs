@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         JavDB LTX 标签接口验证（临时）
 // @namespace    https://github.com/shenshou/MyTamperMonkeyJs
-// @version      0.2.0
-// @description  对照验证 JavDB App 详情接口的旧版 jdSignature 匿名访问能力
+// @version      0.2.1
+// @description  验证 JavDB App 详情 API 的旧版 jdSignature 匿名访问，并与网页标签对照
 // @match        https://javdb.com/v/*
 // @require      https://cdnjs.cloudflare.com/ajax/libs/blueimp-md5/2.19.0/js/md5.min.js
 // @grant        GM_xmlhttpRequest
@@ -31,6 +31,7 @@
     return new Promise((resolve, reject) => {
       GM_xmlhttpRequest({
         method: 'GET',
+        anonymous: true,
         url,
         headers: { Accept: 'application/json', 'Accept-Language': 'zh-TW', ...headers },
         timeout: 12000,
@@ -58,17 +59,21 @@
   }
 
   async function probe() {
+    const timestamp = Math.floor(Date.now() / 1000)
     const signature = buildLegacySignature()
     const path = '/api/v4/movies/' + encodeURIComponent(movieId)
     const { status, payload } = await gmGetJson(API_ORIGIN + path, { jdSignature: signature })
-    const movie = payload?.data?.movie
-    const tags = Array.isArray(movie?.tags) ? movie.tags.map(tag => String(tag?.name || '')).filter(Boolean) : []
+    const movie = payload?.data?.movie ?? payload?.movie ?? null
+    const rawTags = movie?.tags ?? movie?.categories ?? []
+    const tags = Array.isArray(rawTags) ? rawTags.map(tag => typeof tag === 'string' ? tag.trim() : String(tag?.name || tag?.title || '')).filter(Boolean) : []
     const webTags = getWebCategoryTags()
     return {
       request: 'GET ' + path,
-      signatureMode: 'legacy jdSignature only; no X-JD v2; no Authorization; no JavDB cookies',
+      signatureMode: 'legacy jdSignature only; anonymous request; no X-JD v2; no Authorization; no JavDB cookies',
+      signatureTimestamp: timestamp,
+      signatureHeader: 'jdSignature',
       httpStatus: status,
-      businessSuccess: payload?.success === 1 || payload?.success === true,
+      businessSuccess: payload?.success === 1 || payload?.success === '1' || payload?.success === true,
       businessMessage: payload?.message || '',
       businessAction: payload?.action || '',
       requestedMovieId: movieId,
@@ -83,6 +88,8 @@
       webHasLtx: webTags.includes('LTX破解'),
       tagResultMatches: movie ? tags.includes('LTX破解') === webTags.includes('LTX破解') : null,
       responseTopLevelKeys: payload && typeof payload === 'object' ? Object.keys(payload) : [],
+      responseDataKeys: payload?.data && typeof payload.data === 'object' ? Object.keys(payload.data) : [],
+      responsePreview: payload && !movie ? JSON.stringify(payload).slice(0, 1800) : '',
     }
   }
 
@@ -94,14 +101,14 @@
     button{border:0;border-radius:9px;padding:10px 14px;background:#1d4ed8;color:#fff;font:600 13px system-ui;cursor:pointer;box-shadow:0 4px 18px #0003}
     button:disabled{opacity:.6;cursor:wait}.result{display:none;margin-top:8px;width:min(440px,calc(100vw - 36px));max-height:48vh;overflow:auto;padding:10px;border:1px solid #cbd5e1;border-radius:9px;background:#fff;box-shadow:0 8px 28px #0003;white-space:pre-wrap;overflow-wrap:anywhere;font:11px/1.55 ui-monospace,monospace}
     .result.show{display:block}
-  </style><button type="button">重新验证 LTX 标签接口（旧签名）</button><pre class="result" aria-live="polite"></pre>`
+  </style><button type="button">验证 App 详情 API（旧版 jdSignature）</button><pre class="result" aria-live="polite"></pre>`
   document.documentElement.append(host)
   const button = shadow.querySelector('button')
   const result = shadow.querySelector('.result')
   button.addEventListener('click', async () => {
     button.disabled = true
     result.classList.add('show')
-    result.textContent = '正在使用旧版 jdSignature 验证影片：' + movieId + ' …'
+    result.textContent = '正在以匿名方式使用旧版 jdSignature 验证详情 API：' + movieId + ' …'
     try {
       result.textContent = JSON.stringify(await probe(), null, 2)
     } catch (error) {
