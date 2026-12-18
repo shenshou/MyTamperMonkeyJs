@@ -1,13 +1,13 @@
 // ==UserScript==
-// @name         JavDB 评论批量搜索
-// @namespace    https://github.com/shenshou/MyTamperMonkeyJs
+// @name         JavDB 评论批量搜索（测试版）
+// @namespace    https://github.com/shenshou/MyTamperMonkeyJs/tree/feature/javdb-html-tag-filter
 // @version      1.2.4
 // @description  批量搜索番号；支持按影片详情页 HTML 标签筛选 LTX破解 影片，再批量获取评论
 // @match        https://javdb.com/*
 // @grant        GM_getValue
 // @grant        GM_setValue
-// @downloadURL  https://raw.githubusercontent.com/shenshou/MyTamperMonkeyJs/main/scripts/javdb-review-batch.user.js
-// @updateURL    https://raw.githubusercontent.com/shenshou/MyTamperMonkeyJs/main/scripts/javdb-review-batch.user.js
+// @downloadURL  https://raw.githubusercontent.com/shenshou/MyTamperMonkeyJs/feature/javdb-html-tag-filter/scripts/javdb-review-batch.user.js
+// @updateURL   https://raw.githubusercontent.com/shenshou/MyTamperMonkeyJs/feature/javdb-html-tag-filter/scripts/javdb-review-batch.user.js
 // @run-at       document-idle
 // @noframes
 // ==/UserScript==
