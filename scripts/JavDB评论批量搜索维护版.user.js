@@ -97,7 +97,7 @@
   async function getMovieTags(movie,signal) {
     const url=new URL(movie.url,location.origin)
     if(url.origin!==location.origin||!/^\/v\/[a-zA-Z0-9]+\/?$/.test(url.pathname))
-      throw Object.assign(new Error('影片详情地址异常，拒绝请求非 JavDB 页面。'),{retryable:false})
+      throw Object.assign(new Error('影片详情地址异常，拒绝请求非 JavDB 页面。'),{retryable:false,stage:'detail'})
     let response
     try{response=await fetch(url.href,{method:'GET',credentials:'same-origin',cache:'no-store',signal})}
     catch(error){throw Object.assign(new Error('JavDB 影片详情页网络请求失败：'+(error.message||'网络中断')),{cause:error,stage:'detail'})}
