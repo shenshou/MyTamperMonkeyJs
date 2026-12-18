@@ -89,7 +89,7 @@
   async function runApiProbe(path, authMode, token) {
     const signature = buildLegacySignature()
     const headers = { jdSignature: signature.value }
-    if (token) headers.Authorization = /^Bearer\\s/i.test(token) ? token : 'Bearer ' + token
+    if (token) headers.Authorization = /^Bearer\s/i.test(token) ? token : 'Bearer ' + token
     try {
       const result = await gmGetJson(API_ORIGIN + path, headers)
       return {
