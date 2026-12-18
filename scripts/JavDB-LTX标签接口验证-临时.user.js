@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         JavDB LTX 标签接口验证（临时）
 // @namespace    https://github.com/shenshou/MyTamperMonkeyJs
-// @version      0.2.1
-// @description  验证 JavDB App 详情 API 的旧版 jdSignature 匿名访问，并与网页标签对照
+// @version      0.2.2
+// @description  对照验证 JavDB App 详情 API 携带与不携带登录凭据时的响应
 // @match        https://javdb.com/v/*
 // @require      https://cdnjs.cloudflare.com/ajax/libs/blueimp-md5/2.19.0/js/md5.min.js
 // @grant        GM_xmlhttpRequest
@@ -24,7 +24,10 @@
 
   function buildLegacySignature() {
     const timestamp = Math.floor(Date.now() / 1000)
-    return `${timestamp}.${SIGNATURE_SUFFIX}.${md5(`${timestamp}${SIGNATURE_PREFIX}`)}`
+    return {
+      timestamp,
+      value: `${timestamp}.${SIGNATURE_SUFFIX}.${md5(`${timestamp}${SIGNATURE_PREFIX}`)}`,
+    }
   }
 
   function gmGetJson(url, headers = {}) {
@@ -58,38 +61,80 @@
     return block ? [...block.querySelectorAll('.value a')].map(a => a.textContent.trim()).filter(Boolean) : []
   }
 
-  async function probe() {
-    const timestamp = Math.floor(Date.now() / 1000)
-    const signature = buildLegacySignature()
-    const path = '/api/v4/movies/' + encodeURIComponent(movieId)
-    const { status, payload } = await gmGetJson(API_ORIGIN + path, { jdSignature: signature })
+  function summarizeResponse(result, authMode) {
+    const { status, payload } = result
     const movie = payload?.data?.movie ?? payload?.movie ?? null
     const rawTags = movie?.tags ?? movie?.categories ?? []
-    const tags = Array.isArray(rawTags) ? rawTags.map(tag => typeof tag === 'string' ? tag.trim() : String(tag?.name || tag?.title || '')).filter(Boolean) : []
-    const webTags = getWebCategoryTags()
+    const tags = Array.isArray(rawTags)
+      ? rawTags.map(tag => typeof tag === 'string' ? tag.trim() : String(tag?.name || tag?.title || '')).filter(Boolean)
+      : []
     return {
-      request: 'GET ' + path,
-      signatureMode: 'legacy jdSignature only; anonymous request; no X-JD v2; no Authorization; no JavDB cookies',
-      signatureTimestamp: timestamp,
-      signatureHeader: 'jdSignature',
+      authMode,
       httpStatus: status,
       businessSuccess: payload?.success === 1 || payload?.success === '1' || payload?.success === true,
       businessMessage: payload?.message || '',
       businessAction: payload?.action || '',
-      requestedMovieId: movieId,
       returnedMovieId: String(movie?.id ?? ''),
       idMatches: movie ? String(movie.id ?? '') === movieId : null,
       number: String(movie?.number ?? ''),
       appTagCount: tags.length,
       appTags: tags,
       appHasLtx: tags.includes('LTX破解'),
+      responseTopLevelKeys: payload && typeof payload === 'object' ? Object.keys(payload) : [],
+      responseDataKeys: payload?.data && typeof payload.data === 'object' ? Object.keys(payload.data) : [],
+      responsePreview: payload && !movie ? JSON.stringify(payload).slice(0, 1200) : '',
+    }
+  }
+
+  async function runApiProbe(path, authMode, token) {
+    const signature = buildLegacySignature()
+    const headers = { jdSignature: signature.value }
+    if (token) headers.Authorization = /^Bearer\\s/i.test(token) ? token : 'Bearer ' + token
+    try {
+      const result = await gmGetJson(API_ORIGIN + path, headers)
+      return {
+        signatureTimestamp: signature.timestamp,
+        signatureHeader: 'jdSignature',
+        signatureMode: token
+          ? 'legacy jdSignature + Authorization Bearer; anonymous transport; no JavDB cookies'
+          : 'legacy jdSignature only; anonymous transport; no Authorization; no JavDB cookies',
+        ...summarizeResponse(result, authMode),
+      }
+    } catch (error) {
+      return {
+        signatureTimestamp: signature.timestamp,
+        signatureHeader: 'jdSignature',
+        authMode,
+        requestError: error?.message || String(error),
+      }
+    }
+  }
+
+  async function probe(token) {
+    const path = '/api/v4/movies/' + encodeURIComponent(movieId)
+    const webTags = getWebCategoryTags()
+    const anonymous = await runApiProbe(path, 'A: 不带 Authorization', null)
+    const authenticated = token
+      ? await runApiProbe(path, 'B: 携带 Authorization Bearer', token)
+      : { authMode: 'B: 携带 Authorization Bearer', skipped: true, reason: '当前页面 localStorage 中未读取到 jb_appAuthorization' }
+
+    return {
+      request: 'GET ' + path,
+      requestedMovieId: movieId,
+      tokenFound: Boolean(token),
+      tokenReadFrom: '当前 JavDB 页面 localStorage["jb_appAuthorization"]；仅点击按钮时读取',
+      tokenHandling: '不显示、不写入存储、不上传到其他域名；仅用于本次发往 jdforrepam.com 的 B 请求',
+      anonymousResult: anonymous,
+      authorizationResult: authenticated,
       webTagCount: webTags.length,
       webTags,
       webHasLtx: webTags.includes('LTX破解'),
-      tagResultMatches: movie ? tags.includes('LTX破解') === webTags.includes('LTX破解') : null,
-      responseTopLevelKeys: payload && typeof payload === 'object' ? Object.keys(payload) : [],
-      responseDataKeys: payload?.data && typeof payload.data === 'object' ? Object.keys(payload.data) : [],
-      responsePreview: payload && !movie ? JSON.stringify(payload).slice(0, 1800) : '',
+      comparison: {
+        anonymousSuccess: anonymous.businessSuccess === true,
+        authorizationSuccess: authenticated.businessSuccess === true,
+        anonymousReturnedMovieId: anonymous.returnedMovieId || '',
+        authorizationReturnedMovieId: authenticated.returnedMovieId || '',
+      },
     }
   }
 
@@ -108,9 +153,11 @@
   button.addEventListener('click', async () => {
     button.disabled = true
     result.classList.add('show')
-    result.textContent = '正在以匿名方式使用旧版 jdSignature 验证详情 API：' + movieId + ' …'
+    result.textContent = '正在验证详情 API：先匿名请求，再读取本页登录凭据进行对照请求…'
     try {
-      result.textContent = JSON.stringify(await probe(), null, 2)
+      // 按用户授权，仅在主动点击后读取；不持久化、不显示 Token。
+      const token = localStorage.getItem('jb_appAuthorization')?.trim() || ''
+      result.textContent = JSON.stringify(await probe(token), null, 2)
     } catch (error) {
       result.textContent = '验证失败：' + (error?.message || String(error))
     } finally {
