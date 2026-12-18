@@ -19,7 +19,7 @@
 
 安装 Tampermonkey 或 Violentmonkey 后，打开对应 Raw 地址安装：
 
-- [安装 JavDB 评论批量搜索维护版](https://raw.githubusercontent.com/shenshou/MyTamperMonkeyJs/main/scripts/javdb-review-batch.user.js)
+- [安装 JavDB 评论批量搜索](https://raw.githubusercontent.com/shenshou/MyTamperMonkeyJs/main/scripts/javdb-review-batch.user.js)
 - [安装 LTX 批量番号存在性检测](https://raw.githubusercontent.com/shenshou/MyTamperMonkeyJs/main/scripts/ltx-batch-checker.user.js)
 
 脚本更新由各自的 `@downloadURL` / `@updateURL` 指向本仓库的 Raw 文件。安装后由用户脚本管理器按其更新机制检查更新。
