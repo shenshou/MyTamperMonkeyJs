@@ -89,7 +89,7 @@
       const label=String(block.querySelector('strong')?.textContent||'').replace(/\s/g,'').replace(/[：:]$/,'')
       return label==='類別'||label==='类别'
     })
-    if(!blocks.length)throw Object.assign(new Error('未识别到影片详情页的「类别」标签区域；为避免误判，已停止筛选。'),{retryable:false})
+    if(!blocks.length)throw Object.assign(new Error('未识别到影片详情页的「类别」标签区域；为避免误判，已停止筛选。'),{retryable:false,stage:'detail'})
     const tags=blocks.flatMap(block=>[...(block.querySelector('.value')||block).querySelectorAll('a')])
       .map(anchor=>String(anchor.textContent||'').trim()).filter(Boolean)
     return [...new Set(tags)]
@@ -401,7 +401,7 @@
         if(['completed','not-found','skipped'].includes(task.status))continue
         if(task.status==='ambiguous'&&!task.movie)continue
         try{await processTask(task)}
-        catch(error){if(error.name==='AbortError'||state.stopped)break;task.status='failed';task.error=errorText(error,task.movie?'reviews':'search');}
+        catch(error){if(error.name==='AbortError'||state.stopped)break;task.status='failed';task.error=errorText(error,error.stage||(task.movie?'reviews':'search'));}
         render()
       }
     }finally{
