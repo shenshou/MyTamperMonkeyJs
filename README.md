@@ -12,7 +12,7 @@
 
 | 脚本 | 适用网站 | 当前版本 | 功能 |
 | --- | --- | --- | --- |
-| [JavDB 评论批量搜索](scripts/javdb-review-batch.user.js) | JavDB | 1.2.3 | 批量搜索番号，优先使用移动端评论 API，可选每次请求 20/40 条，失败时回退原站分页；支持筛选、复制、暂停与继续 |
+| [JavDB 评论批量搜索](scripts/javdb-review-batch.user.js) | JavDB | 1.2.5 | 仅检查影片详情页「类别」栏；优先按 c7=390、辅助按标签名称包含 LTX 识别目标影片，再获取评论；评论接口优先移动端 API，失败时回退原站分页；支持筛选、复制、暂停与继续 |
 | [LTX 批量番号存在性检测](scripts/ltx-batch-checker.user.js) | LTX | 1.2.1 | 批量检测番号是否存在，并获取 magnet / ed2k 资源链接 |
 
 ## 安装

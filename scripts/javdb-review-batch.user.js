@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         JavDB 评论批量搜索
 // @namespace    https://github.com/shenshou/MyTamperMonkeyJs
-// @version      1.2.3
-// @description  批量搜索番号，优先通过 JavDB 移动端评论接口获取，失败时回退原站分页
+// @version      1.2.5
+// @description  批量搜索番号；支持按影片详情页 HTML 标签筛选 LTX破解 影片，再批量获取评论
 // @match        https://javdb.com/*
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -22,7 +22,7 @@
   const APP_PROFILE={app_channel:'official',app_version:'1.9.44',app_version_number:'10944',platform:'android',system_version:'13',device_model:'Pixel 6',device_name:'Pixel'}
   const API_DEVICE_STORAGE_KEY='javdb-review-batch-app-device-v2'
   let apiDevicePromise=null
-  const state={tasks:[],running:false,paused:false,stopped:false,controller:null,resume:null,lastAt:0,interval:8000,pageSize:20,keywords:'',sinceDate:'',message:'脚本已就绪。优先使用移动端评论接口，失败时回退原站分页。'}
+  const state={tasks:[],running:false,paused:false,stopped:false,controller:null,resume:null,lastAt:0,interval:8000,pageSize:20,keywords:'',sinceDate:'',onlyLtxComments:false,message:'脚本已就绪。可选择仅获取带有 LTX破解 标签的影片评论。'}
 
   function retryAfter(value){
     if(!value)return null
@@ -53,7 +53,7 @@
   }
   function inspectHtmlResponse(response, html, stage) {
     if (!response.ok) {
-      throw Object.assign(new Error('JavDB '+(stage==='search'?'搜索':'评论页')+'返回 HTTP '+response.status), {
+      throw Object.assign(new Error('JavDB '+(stage==='search'?'搜索':stage==='detail'?'影片详情页':'评论页')+'返回 HTTP '+response.status), {
         status:response.status,
         retryAfterMs:retryAfter(response.headers.get('retry-after')),
         challenge:response.headers.get('cf-mitigated')==='challenge',
@@ -83,6 +83,42 @@
     const html=await response.text()
     inspectHtmlResponse(response,html,'search')
     return parseSearch(html)
+  }
+  function parseMovieLtxTagFromDoc(doc) {
+    const infoPanel=doc.querySelector('nav.movie-panel-info')
+    if(!infoPanel)throw Object.assign(new Error('未找到影片详情页的 nav.movie-panel-info 信息区域；为避免误判，已停止筛选。'),{retryable:false,stage:'detail'})
+    const blocks=[...infoPanel.querySelectorAll('.panel-block')].filter(block=>{
+      const label=String(block.querySelector('strong')?.textContent||'').replace(/\s/g,'').replace(/[：:]$/,'')
+      return label==='類別'||label==='类别'
+    })
+    if(!blocks.length)throw Object.assign(new Error('未识别到影片详情页信息区域中的「类别」标签字段；为避免误判，已停止筛选。'),{retryable:false,stage:'detail'})
+    const candidates=blocks.flatMap(block=>[...(block.querySelector('.value')||block).querySelectorAll('a')])
+      .map(anchor=>{
+        const tagName=String(anchor.textContent||'').trim()
+        let url
+        try{url=new URL(anchor.getAttribute('href')||'',location.origin)}catch{return null}
+        const idMatched=url.searchParams.get('c7')==='390'
+        const nameMatched=tagName.toLocaleUpperCase().includes('LTX')
+        return{idMatched,nameMatched,tagName}
+      }).filter(item=>item&&(item.idMatched||item.nameMatched))
+    const matched=candidates.find(item=>item.idMatched)||candidates.find(item=>item.nameMatched)
+    if(!matched)return{isLtx:false,matchedBy:'none',tagName:''}
+    return{
+      isLtx:true,
+      matchedBy:matched.idMatched?(matched.nameMatched?'id+name':'id'):'name',
+      tagName:matched.tagName
+    }
+  }
+  async function getMovieLtxTag(movie,signal) {
+    const url=new URL(movie.url,location.origin)
+    if(url.origin!==location.origin||!/^\/v\/[a-zA-Z0-9]+\/?$/.test(url.pathname))
+      throw Object.assign(new Error('影片详情地址异常，拒绝请求非 JavDB 页面。'),{retryable:false,stage:'detail'})
+    let response
+    try{response=await fetch(url.href,{method:'GET',credentials:'same-origin',cache:'no-store',signal})}
+    catch(error){throw Object.assign(new Error('JavDB 影片详情页网络请求失败：'+(error.message||'网络中断')),{cause:error,stage:'detail'})}
+    const html=await response.text()
+    const doc=inspectHtmlResponse(response,html,'detail')
+    return{...parseMovieLtxTagFromDoc(doc),status:response.status}
   }
   function reviewDateValue(node) {
     const raw=String(node?.getAttribute('datetime')||node?.getAttribute('title')||node?.getAttribute('data-time')||node?.textContent||'').trim()
@@ -245,7 +281,7 @@
     await waitResume();state.lastAt=Date.now()
   }
   function errorText(error,stage){
-    const label=stage==='search'?'JavDB 影片搜索':stage==='api'?'JavDB 移动端评论接口':'JavDB 原站评论页'
+    const label=stage==='search'?'JavDB 影片搜索':stage==='detail'?'JavDB 影片详情页':stage==='api'?'JavDB 移动端评论接口':'JavDB 原站评论页'
     if(error.login)return label+'失败：当前页面已跳转或返回登录界面，请先在 JavDB 登录后重新运行。'
     if(error.status===403)return label+'被拒绝：'+(error.challenge?'检测到 Cloudflare Challenge。':'上游返回 HTTP 403。')+'脚本不会尝试绕过验证或访问限制。'
     if(error.status===429)return label+'触发 HTTP 429；脚本将遵循 Retry-After 并限制重试。'
@@ -314,6 +350,15 @@
       if(exact.length>1){task.status='ambiguous';task.error='找到多个完全匹配结果，请选择影片。';return}
       task.movie=exact[0];task.nextPage=Math.max(1,Number(task.nextPage)||1)
     }
+    if(state.onlyLtxComments&&!task.ltxChecked){
+      const result=await requestPolicy(task,'detail',()=>getMovieLtxTag(task.movie,state.controller.signal))
+      task.ltxMatch=result;task.ltxChecked=true;render()
+      if(!result.isLtx){
+        task.status='skipped'
+        task.warning='类别栏未发现 LTX 标签（ID c7=390 或名称包含 LTX），已按筛选设置跳过评论请求。'
+        return
+      }
+    }
     const appendPage=(items,page)=>{
       const previous=(task.reviews||[]).length
       task.reviews=dedupe([...(task.reviews||[]),...items])
@@ -367,10 +412,10 @@
     try{
       for(const task of state.tasks){
         if(state.stopped)break
-        if(['completed','not-found'].includes(task.status))continue
+        if(['completed','not-found','skipped'].includes(task.status))continue
         if(task.status==='ambiguous'&&!task.movie)continue
         try{await processTask(task)}
-        catch(error){if(error.name==='AbortError'||state.stopped)break;task.status='failed';task.error=errorText(error,task.movie?'reviews':'search');}
+        catch(error){if(error.name==='AbortError'||state.stopped)break;task.status='failed';task.error=errorText(error,error.stage||(task.movie?'reviews':'search'));}
         render()
       }
     }finally{
@@ -391,7 +436,7 @@
   }
   function newBatch(numbers){
     if(state.running)return
-    state.tasks=numbers.map((number,i)=>({id:String(i)+'-'+number,number,status:'queued',movie:null,candidates:[],reviews:[],pagesFetched:0,nextPage:1,nextPageUrl:null,source:null,error:'',warning:''}))
+    state.tasks=numbers.map((number,i)=>({id:String(i)+'-'+number,number,status:'queued',movie:null,candidates:[],ltxMatch:null,ltxChecked:false,reviews:[],pagesFetched:0,nextPage:1,nextPageUrl:null,source:null,error:'',warning:''}))
     state.lastAt=0;runQueue()
   }
   function copyAll(){
@@ -413,6 +458,7 @@
 .body{padding:13px;overflow:auto}label{display:block;margin:0 0 5px;color:#475467;font-size:11px;font-weight:700}
 textarea{display:block;width:100%;min-height:92px;resize:vertical;padding:9px;border:1px solid #cfd5df;border-radius:8px;color:#20242b;background:#fff}
 .settings{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:10px 0}
+.toggle-setting{margin:2px 0 10px}.toggle-setting label{display:flex;align-items:center;gap:7px;margin:0}.toggle-setting input{width:auto;margin:0}
 input,select{width:100%;padding:8px;border:1px solid #cfd5df;border-radius:8px;background:#fff;color:#20242b}
 .actions{display:flex;gap:7px;flex-wrap:wrap;margin:10px 0}
 .actions button,.candidate button{border:0;border-radius:7px;padding:8px 11px;background:#2563eb;color:#fff;cursor:pointer}
@@ -441,19 +487,20 @@ input,select{width:100%;padding:8px;border:1px solid #cfd5df;border-radius:8px;b
 <div><label for="keywords">评论关键词（可选）</label><input id="keywords" placeholder="多个词用逗号分隔"/></div>
 <div><label for="since">评论起始日期（可选）</label><input id="since" type="date"/></div>
 </div>
+<div class="toggle-setting"><label><input id="onlyLtx" type="checkbox"/>仅获取 LTX破解 影片评论（先检查影片标签）</label></div>
 <div class="actions">
 <button type="button" data-action="start">开始新批次</button><button type="button" class="secondary" data-action="pause">暂停</button><button type="button" class="secondary" data-action="resume">继续</button><button type="button" class="danger" data-action="stop">停止</button><button type="button" class="secondary" data-action="copy">复制筛选结果</button>
 </div>
 <div class="message" id="message" role="status"></div><div class="stats" id="stats"></div><div id="results"></div>
 </div>
-<footer class="foot">优先通过 JavDB 移动端评论接口获取，可选择每次请求 20 条（默认）或 40 条；接口不可用时回退原站 /reviews/lastest 分页（数量由网站决定）。评论仅保存在当前页面内存；本机油猴存储只保存设备签名凭据，不缓存评论。接口请求不携带 JavDB Cookie 或账号登录令牌。脚本不会绕过验证码或上游访问限制。</footer>
+<footer class="foot">评论优先通过 JavDB 移动端评论接口获取，可选择每次请求 20 条（默认）或 40 条；接口不可用时回退原站 /reviews/lastest 分页。启用 LTX破解 筛选时，先读取 JavDB 影片详情页 HTML 标签，不含该标签则跳过评论请求。评论仅保存在当前页面内存；本机油猴存储只保存评论接口设备签名凭据，不缓存评论。脚本不会绕过验证码或上游访问限制。</footer>
 </section>`
   const $=s=>shadow.querySelector(s),launcher=$('.launcher'),panel=$('.panel'),message=$('#message'),results=$('#results')
-  const numbers=$('#numbers'),interval=$('#interval'),pageSize=$('#pageSize'),keywords=$('#keywords'),sinceInput=$('#since')
-  function label(status){return({queued:'排队中',searching:'搜索影片中',fetching:'获取评论中',retrying:'等待重试',completed:'已完成',failed:'失败','not-found':'未找到',ambiguous:'需要选择',paused:'已暂停'})[status]||status}
+  const numbers=$('#numbers'),interval=$('#interval'),pageSize=$('#pageSize'),keywords=$('#keywords'),sinceInput=$('#since'),onlyLtx=$('#onlyLtx')
+  function label(status){return({queued:'排队中',searching:'搜索影片中',fetching:'获取评论中',retrying:'等待重试',completed:'已完成',skipped:'已跳过',failed:'失败','not-found':'未找到',ambiguous:'需要选择',paused:'已暂停'})[status]||status}
   function render(){
     message.textContent=state.message
-    const done=state.tasks.filter(t=>['completed','not-found','failed','ambiguous'].includes(t.status)).length
+    const done=state.tasks.filter(t=>['completed','skipped','not-found','failed','ambiguous'].includes(t.status)).length
     const total=state.tasks.reduce((n,t)=>n+(t.reviews?.length||0),0)
     $('#stats').textContent=state.tasks.length?'进度 '+done+'/'+state.tasks.length+' · 已获取评论 '+total+' 条':'尚无任务。'
     results.replaceChildren()
@@ -463,6 +510,13 @@ input,select{width:100%;padding:8px;border:1px solid #cfd5df;border-radius:8px;b
       const title=document.createElement('b');title.textContent=task.number
       const badge=document.createElement('span');badge.className='badge '+task.status;badge.textContent=label(task.status);head.append(title,badge);card.append(head)
       if(task.movie){const movie=document.createElement('a');movie.href=task.movie.url;movie.target='_blank';movie.rel='noopener noreferrer';movie.textContent=task.movie.title+' · '+(task.reviews?.length||0)+' 条评论 · '+(task.pagesFetched||0)+' 页 · JavDB 评论';card.append(movie)}
+      if(task.ltxChecked){
+        const tagLine=document.createElement('p');tagLine.className='stats'
+        const match=task.ltxMatch
+        const method=match?.matchedBy==='id+name'?'ID c7=390 + 名称包含 LTX':match?.matchedBy==='id'?'ID c7=390':match?.matchedBy==='name'?'名称包含 LTX':'未命中'
+        tagLine.textContent='LTX 标签：'+(match?.isLtx?'命中':'未命中')+'（'+method+(match?.tagName?'；标签名：'+match.tagName:'')+'）'
+        card.append(tagLine)
+      }
       if(task.error){const p=document.createElement('p');p.className='error';p.textContent=task.error;card.append(p)}
       if(task.warning){const p=document.createElement('p');p.className='warning';p.textContent=task.warning;card.append(p)}
       if(task.status==='ambiguous'&&task.candidates?.length)task.candidates.forEach((candidate,candidateIndex)=>{
@@ -489,7 +543,7 @@ input,select{width:100%;padding:8px;border:1px solid #cfd5df;border-radius:8px;b
     if(action==='start'){
       const list=parseNumbers(numbers.value)
       if(!list.length){state.message='没有识别到有效番号。';render();return}
-      state.interval=Number(interval.value)||8000;state.pageSize=Number(pageSize.value)||20;state.keywords=keywords.value;state.sinceDate=sinceInput.value;newBatch(list)
+      state.interval=Number(interval.value)||8000;state.pageSize=Number(pageSize.value)||20;state.keywords=keywords.value;state.sinceDate=sinceInput.value;state.onlyLtxComments=onlyLtx.checked;newBatch(list)
     }
     if(action==='pause')pause()
     if(action==='resume')resume()
