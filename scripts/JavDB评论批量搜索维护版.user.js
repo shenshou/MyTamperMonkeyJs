@@ -1,13 +1,13 @@
 // ==UserScript==
 // @name         JavDB 评论批量搜索（测试版）
 // @namespace    https://github.com/shenshou/MyTamperMonkeyJs/tree/feature/javdb-html-tag-filter
-// @version      1.2.4
+// @version      1.2.5
 // @description  批量搜索番号；支持按影片详情页 HTML 标签筛选 LTX破解 影片，再批量获取评论
 // @match        https://javdb.com/*
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @downloadURL  https://raw.githubusercontent.com/shenshou/MyTamperMonkeyJs/feature/javdb-html-tag-filter/scripts/JavDB评论批量搜索维护版.user.js
-// @updateURL   https://raw.githubusercontent.com/shenshou/MyTamperMonkeyJs/feature/javdb-html-tag-filter/scripts/JavDB评论批量搜索维护版.user.js
+// @updateURL  https://raw.githubusercontent.com/shenshou/MyTamperMonkeyJs/feature/javdb-html-tag-filter/scripts/JavDB评论批量搜索维护版.user.js
 // @run-at       document-idle
 // @noframes
 // ==/UserScript==
@@ -84,17 +84,30 @@
     inspectHtmlResponse(response,html,'search')
     return parseSearch(html)
   }
-  function parseMovieTagsFromDoc(doc) {
+  function parseMovieLtxTagFromDoc(doc) {
     const blocks=[...doc.querySelectorAll('.panel-block')].filter(block=>{
       const label=String(block.querySelector('strong')?.textContent||'').replace(/\s/g,'').replace(/[：:]$/,'')
       return label==='類別'||label==='类别'
     })
     if(!blocks.length)throw Object.assign(new Error('未识别到影片详情页的「类别」标签区域；为避免误判，已停止筛选。'),{retryable:false,stage:'detail'})
-    const tags=blocks.flatMap(block=>[...(block.querySelector('.value')||block).querySelectorAll('a')])
-      .map(anchor=>String(anchor.textContent||'').trim()).filter(Boolean)
-    return [...new Set(tags)]
+    const candidates=blocks.flatMap(block=>[...(block.querySelector('.value')||block).querySelectorAll('a')])
+      .map(anchor=>{
+        const tagName=String(anchor.textContent||'').trim()
+        let url
+        try{url=new URL(anchor.getAttribute('href')||'',location.origin)}catch{return null}
+        const idMatched=url.searchParams.get('c7')==='390'
+        const nameMatched=tagName.toLocaleUpperCase().includes('LTX')
+        return{idMatched,nameMatched,tagName}
+      }).filter(item=>item&&(item.idMatched||item.nameMatched))
+    const matched=candidates.find(item=>item.idMatched)||candidates.find(item=>item.nameMatched)
+    if(!matched)return{isLtx:false,matchedBy:'none',tagName:''}
+    return{
+      isLtx:true,
+      matchedBy:matched.idMatched?(matched.nameMatched?'id+name':'id'):'name',
+      tagName:matched.tagName
+    }
   }
-  async function getMovieTags(movie,signal) {
+  async function getMovieLtxTag(movie,signal) {
     const url=new URL(movie.url,location.origin)
     if(url.origin!==location.origin||!/^\/v\/[a-zA-Z0-9]+\/?$/.test(url.pathname))
       throw Object.assign(new Error('影片详情地址异常，拒绝请求非 JavDB 页面。'),{retryable:false,stage:'detail'})
@@ -103,7 +116,7 @@
     catch(error){throw Object.assign(new Error('JavDB 影片详情页网络请求失败：'+(error.message||'网络中断')),{cause:error,stage:'detail'})}
     const html=await response.text()
     const doc=inspectHtmlResponse(response,html,'detail')
-    return{tags:parseMovieTagsFromDoc(doc),status:response.status}
+    return{...parseMovieLtxTagFromDoc(doc),status:response.status}
   }
   function reviewDateValue(node) {
     const raw=String(node?.getAttribute('datetime')||node?.getAttribute('title')||node?.getAttribute('data-time')||node?.textContent||'').trim()
@@ -335,13 +348,12 @@
       if(exact.length>1){task.status='ambiguous';task.error='找到多个完全匹配结果，请选择影片。';return}
       task.movie=exact[0];task.nextPage=Math.max(1,Number(task.nextPage)||1)
     }
-    if(state.onlyLtxComments&&!task.tagsChecked){
-      const result=await requestPolicy(task,'detail',()=>getMovieTags(task.movie,state.controller.signal))
-      task.tags=result.tags;task.tagsChecked=true;render()
-      const hasLtx=task.tags.some(tag=>tag.toLocaleLowerCase()==='ltx破解')
-      if(!hasLtx){
+    if(state.onlyLtxComments&&!task.ltxChecked){
+      const result=await requestPolicy(task,'detail',()=>getMovieLtxTag(task.movie,state.controller.signal))
+      task.ltxMatch=result;task.ltxChecked=true;render()
+      if(!result.isLtx){
         task.status='skipped'
-        task.warning='影片标签不包含「LTX破解」，已按筛选设置跳过评论请求。'
+        task.warning='类别栏未发现 LTX 标签（ID c7=390 或名称包含 LTX），已按筛选设置跳过评论请求。'
         return
       }
     }
@@ -422,7 +434,7 @@
   }
   function newBatch(numbers){
     if(state.running)return
-    state.tasks=numbers.map((number,i)=>({id:String(i)+'-'+number,number,status:'queued',movie:null,candidates:[],tags:[],tagsChecked:false,reviews:[],pagesFetched:0,nextPage:1,nextPageUrl:null,source:null,error:'',warning:''}))
+    state.tasks=numbers.map((number,i)=>({id:String(i)+'-'+number,number,status:'queued',movie:null,candidates:[],ltxMatch:null,ltxChecked:false,reviews:[],pagesFetched:0,nextPage:1,nextPageUrl:null,source:null,error:'',warning:''}))
     state.lastAt=0;runQueue()
   }
   function copyAll(){
@@ -496,7 +508,13 @@ input,select{width:100%;padding:8px;border:1px solid #cfd5df;border-radius:8px;b
       const title=document.createElement('b');title.textContent=task.number
       const badge=document.createElement('span');badge.className='badge '+task.status;badge.textContent=label(task.status);head.append(title,badge);card.append(head)
       if(task.movie){const movie=document.createElement('a');movie.href=task.movie.url;movie.target='_blank';movie.rel='noopener noreferrer';movie.textContent=task.movie.title+' · '+(task.reviews?.length||0)+' 条评论 · '+(task.pagesFetched||0)+' 页 · JavDB 评论';card.append(movie)}
-      if(task.tagsChecked){const tagLine=document.createElement('p');tagLine.className='stats';tagLine.textContent='影片标签：'+(task.tags.length?task.tags.join('、'):'（未提取到标签）');card.append(tagLine)}
+      if(task.ltxChecked){
+        const tagLine=document.createElement('p');tagLine.className='stats'
+        const match=task.ltxMatch
+        const method=match?.matchedBy==='id+name'?'ID c7=390 + 名称包含 LTX':match?.matchedBy==='id'?'ID c7=390':match?.matchedBy==='name'?'名称包含 LTX':'未命中'
+        tagLine.textContent='LTX 标签：'+(match?.isLtx?'命中':'未命中')+'（'+method+(match?.tagName?'；标签名：'+match.tagName:'')+'）'
+        card.append(tagLine)
+      }
       if(task.error){const p=document.createElement('p');p.className='error';p.textContent=task.error;card.append(p)}
       if(task.warning){const p=document.createElement('p');p.className='warning';p.textContent=task.warning;card.append(p)}
       if(task.status==='ambiguous'&&task.candidates?.length)task.candidates.forEach((candidate,candidateIndex)=>{
