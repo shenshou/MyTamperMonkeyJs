@@ -85,11 +85,13 @@
     return parseSearch(html)
   }
   function parseMovieLtxTagFromDoc(doc) {
-    const blocks=[...doc.querySelectorAll('.panel-block')].filter(block=>{
+    const infoPanel=doc.querySelector('nav.movie-panel-info')
+    if(!infoPanel)throw Object.assign(new Error('未找到影片详情页的 nav.movie-panel-info 信息区域；为避免误判，已停止筛选。'),{retryable:false,stage:'detail'})
+    const blocks=[...infoPanel.querySelectorAll('.panel-block')].filter(block=>{
       const label=String(block.querySelector('strong')?.textContent||'').replace(/\s/g,'').replace(/[：:]$/,'')
       return label==='類別'||label==='类别'
     })
-    if(!blocks.length)throw Object.assign(new Error('未识别到影片详情页的「类别」标签区域；为避免误判，已停止筛选。'),{retryable:false,stage:'detail'})
+    if(!blocks.length)throw Object.assign(new Error('未识别到影片详情页信息区域中的「类别」标签字段；为避免误判，已停止筛选。'),{retryable:false,stage:'detail'})
     const candidates=blocks.flatMap(block=>[...(block.querySelector('.value')||block).querySelectorAll('a')])
       .map(anchor=>{
         const tagName=String(anchor.textContent||'').trim()
