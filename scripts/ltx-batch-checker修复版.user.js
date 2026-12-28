@@ -17,8 +17,6 @@
   const MAX_BATCH_SIZE = 300
   const RESOURCE_BATCH_SIZE = 60
   const PAGE_SIZE = 60
-  const RESOURCE_CACHE_TTL_MS = 30 * 60 * 1000
-  const resourceLinkCache = new Map()
   const REQUEST_INTERVALS = [1000, 3000, 5000, 8000, 10000, 15000]
   let requestGapMs = 1000
   const encoder = new TextEncoder()
@@ -249,21 +247,6 @@
     return String(item?.resourceId ?? item?.linkId ?? '').trim()
   }
 
-  function getResourceCacheKey(code, resourceId = '') {
-    return normalizeCode(code) + '\0' + String(resourceId || '').trim()
-  }
-
-  function getCachedResourceLink(code, resourceId = '') {
-    const key = getResourceCacheKey(code, resourceId)
-    const cached = resourceLinkCache.get(key)
-    if (!cached) return ''
-    if (Date.now() - cached.timestamp >= RESOURCE_CACHE_TTL_MS) {
-      resourceLinkCache.delete(key)
-      return ''
-    }
-    return cached.link
-  }
-
   async function claimResourceLinks(requestItems, signal) {
     const links = new Map()
     const pending = []
@@ -272,16 +255,10 @@
     for (const requestItem of requestItems) {
       const code = normalizeCode(requestItem.code)
       const resourceId = String(requestItem.resourceId || '').trim()
-      const key = getResourceCacheKey(code, resourceId)
+      const key = normalizeCode(code) + '\0' + resourceId
       if (!code || seen.has(key)) continue
       seen.add(key)
-
-      const cached = getCachedResourceLink(code, resourceId)
-      if (cached) {
-        links.set(key, cached)
-      } else {
-        pending.push({ code, resourceId })
-      }
+      pending.push({ code, resourceId })
     }
 
     if (!pending.length) return links
@@ -331,9 +308,8 @@
 
       if (!matched) continue
 
-      const key = getResourceCacheKey(code, matched.resourceId)
+      const key = normalizeCode(code) + '\0' + matched.resourceId
       links.set(key, link)
-      resourceLinkCache.set(key, { link, timestamp: Date.now() })
     }
 
     return links
@@ -453,9 +429,8 @@
           for (const item of claimItems) {
             const sourceItem = byCode.get(item.code)
             const resourceId = getResourceId(sourceItem)
-            const link = claimedLinks.get(getResourceCacheKey(item.code, resourceId)) ||
-              (!resourceId ? claimedLinks.get(getResourceCacheKey(item.code)) : '') ||
-              getCachedResourceLink(item.code, resourceId)
+            const link = claimedLinks.get(normalizeCode(item.code) + '\0' + resourceId) ||
+              (!resourceId ? claimedLinks.get(normalizeCode(item.code) + '\0') : '')
 
             const type = getResourceType(link)
             if (type) {
