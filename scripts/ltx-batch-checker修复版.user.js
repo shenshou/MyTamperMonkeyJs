@@ -322,7 +322,8 @@
       let matched = null
 
       if (resourceId) {
-        matched = candidates.find(item => item.resourceId === resourceId) || null
+        matched = candidates.find(item => item.resourceId === resourceId) ||
+          (candidates.length === 1 && !candidates[0].resourceId ? candidates[0] : null)
       } else if (candidates.length === 1) {
         // 部分响应可能省略 resourceId；只有该番号本批次唯一时才允许按番号回退。
         matched = candidates[0]
