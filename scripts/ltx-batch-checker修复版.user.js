@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ltx-batch-checker修复版
 // @namespace    https://github.com/shenshou/MyTamperMonkeyJs
-// @version      1.2.2
+// @version      1.2.3
 // @description  在 LTX 官方网站内批量检测番号、获取资源链接，并可精简 ed2k 文件名。
 // @match        https://ltxlib.dpdns.org/*
 // @downloadURL  https://raw.githubusercontent.com/shenshou/MyTamperMonkeyJs/main/scripts/ltx-batch-checker%E4%BF%AE%E5%A4%8D%E7%89%88.user.js
@@ -17,6 +17,8 @@
   const MAX_BATCH_SIZE = 300
   const RESOURCE_BATCH_SIZE = 60
   const PAGE_SIZE = 60
+  const RESOURCE_CACHE_TTL_MS = 30 * 60 * 1000
+  const resourceLinkCache = new Map()
   const REQUEST_INTERVALS = [1000, 3000, 5000, 8000, 10000, 15000]
   let requestGapMs = 1000
   const encoder = new TextEncoder()
@@ -243,6 +245,99 @@
     return ''
   }
 
+  function getResourceId(item) {
+    return String(item?.resourceId ?? item?.linkId ?? '').trim()
+  }
+
+  function getResourceCacheKey(code, resourceId = '') {
+    return normalizeCode(code) + '\0' + String(resourceId || '').trim()
+  }
+
+  function getCachedResourceLink(code, resourceId = '') {
+    const key = getResourceCacheKey(code, resourceId)
+    const cached = resourceLinkCache.get(key)
+    if (!cached) return ''
+    if (Date.now() - cached.timestamp >= RESOURCE_CACHE_TTL_MS) {
+      resourceLinkCache.delete(key)
+      return ''
+    }
+    return cached.link
+  }
+
+  async function claimResourceLinks(requestItems, signal) {
+    const links = new Map()
+    const pending = []
+    const seen = new Set()
+
+    for (const requestItem of requestItems) {
+      const code = normalizeCode(requestItem.code)
+      const resourceId = String(requestItem.resourceId || '').trim()
+      const key = getResourceCacheKey(code, resourceId)
+      if (!code || seen.has(key)) continue
+      seen.add(key)
+
+      const cached = getCachedResourceLink(code, resourceId)
+      if (cached) {
+        links.set(key, cached)
+      } else {
+        pending.push({ code, resourceId })
+      }
+    }
+
+    if (!pending.length) return links
+
+    const submitClaim = () => requestApi('/api/resources/claim', 'POST', {
+      items: pending.map(item => item.resourceId
+        ? { code: item.code, resourceId: item.resourceId }
+        : { code: item.code }),
+    }, signal)
+
+    let response
+    try {
+      response = await submitClaim()
+    } catch (error) {
+      if (error?.reason !== 'cryptoSession') throw error
+      activeSession = null
+      response = await submitClaim()
+    }
+
+    if (!Array.isArray(response?.results)) {
+      throw new Error('LTX 资源领取响应缺少 results 数组')
+    }
+
+    const requestedByCode = new Map()
+    for (const item of pending) {
+      const entries = requestedByCode.get(item.code) || []
+      entries.push(item)
+      requestedByCode.set(item.code, entries)
+    }
+
+    for (const result of response.results) {
+      const code = normalizeCode(result?.code)
+      const link = typeof result?.link === 'string' ? result.link : ''
+      if (!code || !getResourceType(link)) continue
+
+      const resourceId = String(result?.resourceId || '').trim()
+      const candidates = requestedByCode.get(code) || []
+      let matched = null
+
+      if (resourceId) {
+        matched = candidates.find(item => item.resourceId === resourceId) || null
+      } else if (candidates.length === 1) {
+        // 部分响应可能省略 resourceId；只有该番号本批次唯一时才允许按番号回退。
+        matched = candidates[0]
+      }
+
+      if (!matched) continue
+
+      const key = getResourceCacheKey(code, matched.resourceId)
+      links.set(key, link)
+      resourceLinkCache.set(key, { link, timestamp: Date.now() })
+    }
+
+    return links
+  }
+
   async function fetchResourceLinks(existsItems, signal) {
     const groups = []
     for (let offset = 0; offset < existsItems.length; offset += RESOURCE_BATCH_SIZE) {
@@ -270,7 +365,7 @@
             if (error?.status === 429 && attempt === 0) {
               const delay = retryDelay(error)
               if (delay === null || delay > 15 * 60 * 1000) throw error
-              setMessage('资源链接接口返回 HTTP 429，遵循 Retry-After，' + Math.ceil(delay / 1000) + ' 秒后重试。', 'warn')
+              setMessage('资源元数据接口返回 HTTP 429，遵循 Retry-After，' + Math.ceil(delay / 1000) + ' 秒后重试。', 'warn')
               await sleep(delay, signal)
               attempt += 1
               continue
@@ -285,23 +380,94 @@
         }
 
         const byCode = new Map()
-        for (const item of items) {
-          const code = normalizeCode(item?.code)
-          if (code && typeof item?.link === 'string') byCode.set(code, item.link)
+        for (const sourceItem of items) {
+          const code = normalizeCode(sourceItem?.code)
+          if (code) byCode.set(code, sourceItem)
         }
+
+        const claimRequests = []
+        const claimItems = []
         for (const item of group) {
-          const link = byCode.get(item.code) || ''
-          const type = getResourceType(link)
-          if (type) {
-            item.resourceLink = link
-            item.resourceType = type
+          const sourceItem = byCode.get(item.code)
+          const directLink = typeof sourceItem?.link === 'string' ? sourceItem.link : ''
+          const directType = getResourceType(directLink)
+
+          if (directType) {
+            item.resourceLink = directLink
+            item.resourceType = directType
             item.resourceStatus = 'available'
             item.resourceError = ''
+            continue
+          }
+
+          if (directLink) {
+            item.resourceLink = ''
+            item.resourceType = ''
+            item.resourceStatus = 'error'
+            item.resourceError = '上游返回了不支持的链接格式'
+            continue
+          }
+
+          const resourceId = getResourceId(sourceItem)
+          if (sourceItem?.hasLink === true || resourceId) {
+            claimRequests.push({
+              code: item.code,
+              resourceId,
+            })
+            claimItems.push(item)
           } else {
             item.resourceLink = ''
             item.resourceType = ''
-            item.resourceStatus = link ? 'error' : 'missing'
-            item.resourceError = link ? '上游返回了不支持的链接格式' : ''
+            item.resourceStatus = 'missing'
+            item.resourceError = ''
+          }
+        }
+
+        if (claimRequests.length) {
+          let claimedLinks
+          attempt = 0
+          while (true) {
+            try {
+              claimedLinks = await claimResourceLinks(claimRequests, signal)
+              break
+            } catch (error) {
+              if (error?.name === 'AbortError' || signal.aborted) throw error
+              if (error?.status === 429 && attempt === 0) {
+                const delay = retryDelay(error)
+                if (delay === null || delay > 15 * 60 * 1000) throw error
+                setMessage('资源领取接口返回 HTTP 429，遵循 Retry-After，' + Math.ceil(delay / 1000) + ' 秒后重试。', 'warn')
+                await sleep(delay, signal)
+                attempt += 1
+                continue
+              }
+              if (!error?.status && attempt === 0) {
+                await sleep(1500, signal)
+                attempt += 1
+                continue
+              }
+              throw error
+            }
+          }
+
+          for (const item of claimItems) {
+            const sourceItem = byCode.get(item.code)
+            const resourceId = getResourceId(sourceItem)
+            const link = claimedLinks.get(getResourceCacheKey(item.code, resourceId)) ||
+              (!resourceId ? claimedLinks.get(getResourceCacheKey(item.code)) : '') ||
+              getCachedResourceLink(item.code, resourceId)
+
+            const type = getResourceType(link)
+            if (type) {
+              item.resourceLink = link
+              item.resourceType = type
+              item.resourceStatus = 'available'
+              item.resourceError = ''
+            } else {
+              item.resourceLink = ''
+              item.resourceType = ''
+              item.resourceStatus = 'missing'
+              item.resourceError = ''
+            }
           }
         }
       } catch (error) {
@@ -314,7 +480,7 @@
         if (error?.status === 403 || error?.status === 429) {
           for (const remaining of groups.slice(groupIndex + 1).flat()) {
             remaining.resourceStatus = 'error'
-            remaining.resourceError = '上游限制了资源链接请求，未继续查询'
+            remaining.resourceError = '上游限制了资源请求，未继续查询'
           }
           break
         }
